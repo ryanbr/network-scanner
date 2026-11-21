@@ -4995,6 +4995,7 @@ function setupFrameHandling(page, forceDebug) {
                    siteConfig,
                    dumpUrls,
                    matchedUrlsLogFile,
+                   logWrite: bufferedLogWrite,   // share nwss's 2s log batch so these lines stay in write order
                    forceDebug,
                    userAgent: curlUserAgent,
                    resourceType,
@@ -5036,6 +5037,7 @@ function setupFrameHandling(page, forceDebug) {
                    siteConfig,
                    dumpUrls,
                    matchedUrlsLogFile,
+                   logWrite: bufferedLogWrite,   // share nwss's 2s log batch so these lines stay in write order
                    forceDebug,
                    userAgent: curlUserAgent,
                    resourceType,
@@ -5108,6 +5110,7 @@ function setupFrameHandling(page, forceDebug) {
          siteConfig,
          dumpUrls,
          matchedUrlsLogFile,
+         logWrite: bufferedLogWrite,   // share nwss's 2s log batch so these lines stay in write order
          forceDebug,
          resourceType: null // Response handler doesn't have direct access to resource type
        });
