@@ -29,6 +29,8 @@
 const fs = require('fs');
 const path = require('path');
 const { matchEntries } = require('../lib/har');
+// Same coercion nwss.js --har uses when merging the two `blocked` lists.
+const { toPatternArray } = require('../lib/pattern-list');
 const { pageUrlForSite, urlsOf } = require('../lib/capture');
 const { parseCapture } = require('../lib/capture');
 const { formatRules } = require('../lib/output');
@@ -147,7 +149,15 @@ const { matchedDomains, hostsByKey, stats } = matchEntries(har.entries, siteConf
   // Same three keys nwss.js --har now passes. These two tools read the same
   // config and the same capture and must not disagree -- they already did once
   // over even_blocked, which gave 2 rules through one and 5 through the other.
-  blocked: cfgBlockedList,
+  //
+  // And again here, over the VALUE rather than the key: this read the GLOBAL
+  // `blocked` only, while nwss.js --har merges global + per-site. The two
+  // agreed for as long as the key was matched against the hostname, because a
+  // regex-shaped entry was inert on both paths; the moment it started working
+  // in nwss, a per-site entry blocked there and not here. Merged the same way,
+  // through the same helper, so a bare string cannot be spread into characters
+  // on either side.
+  blocked: [...toPatternArray(cfgBlockedList), ...toPatternArray(siteConfig.blocked)],
   blockDomainsByUrl: blockByUrl,
   ignoreDomainsByUrl: ignoreByUrl
 });

@@ -30,8 +30,6 @@ if (useCloak) {
 }
 const fs = require('fs');
 const os = require('os');
-const net = require('net');
-const psl = require('psl');
 const path = require('path');
 const { createRotatingResolver, createDnsCircuitBreaker, parseDnsServers, isNonExistenceError, dohTemplatesForResolvers } = require('./lib/dns');
 // Fetch/XHR interception + CSS element blocking: both are page injections that
@@ -72,7 +70,9 @@ const { processResults } = require('./lib/post-processing');
 const { parseCapture, selectSitesForCapture, matchEntries: matchCaptureEntries, pageUrlForSite } = require('./lib/capture');
 // dig/whois confirmation for the capture path, shared with scripts/har-rules.js
 const { confirmCaptureDomains } = require('./lib/capture-confirm');
-const { useSubDomainsFor } = require('./lib/har');
+const { useSubDomainsFor, rootDomainForHost } = require('./lib/har');
+// One compiler for a config key's regex list, shared with the capture path.
+const { compilePatternList, toPatternArray } = require('./lib/pattern-list');
 // Colorize various text when used
 const { messageColors, formatLogMessage } = require('./lib/colorize');
 const TIMEOUT_TAG = messageColors.processing('[TIMEOUT]');
@@ -1491,47 +1491,10 @@ function getCompiledRegexes(patterns) {
   return arr.map(p => getCompiledRegex(p));
 }
 
-/**
- * Compile a list of regex pattern strings, WARNING loudly on any that fail
- * compilation instead of:
- *   (a) silently dropping them (old ignoreDomainsByUrl/blockDomainsByUrl
- *       behavior) -- made debugging "why isn't my pattern matching?"
- *       miserable, and
- *   (b) hard-throwing at module load (old `blocked` behavior) -- one bad
- *       pattern would kill the whole scan startup.
- *
- * Returns the array of successfully compiled regexes. Failed patterns are
- * skipped with a single warn line per failure naming the config key + the
- * source string + the regex error -- enough to find and fix without
- * grepping through diff history.
- *
- * @param {string} configKey - name of the config key, for warn context
- * @param {string[]} patterns - raw regex source strings
- * @param {(p:string)=>RegExp} [compile] - compile fn (defaults to new RegExp)
- * @returns {RegExp[]}
- */
-function compilePatternList(configKey, patterns, compile = (p) => new RegExp(p)) {
-  // A bare string is one pattern. Without this a string silently produced zero
-  // patterns -- the feature looked configured and did nothing. Covers the GLOBAL
-  // `blocked` list too, which normalizeSiteConfig() never touches since it only
-  // walks per-site config.
-  //
-  // An EMPTY string must NOT become [''], the way the same guard in
-  // STRING_TO_ARRAY_FIELDS is careful about: new RegExp('') is /(?:)/, which
-  // matches every URL, so coercing it would turn an obviously-empty setting into
-  // block-everything. Empty means no patterns.
-  if (typeof patterns === 'string') patterns = patterns.length > 0 ? [patterns] : [];
-  if (!Array.isArray(patterns)) return [];
-  const out = [];
-  for (const p of patterns) {
-    try {
-      out.push(compile(p));
-    } catch (err) {
-      console.warn(formatLogMessage('warn', `[config] ${configKey} pattern dropped (compile error): ${JSON.stringify(p)} -- ${err.message}`));
-    }
-  }
-  return out;
-}
+// compilePatternList now lives in lib/pattern-list.js: lib/har.js reads the
+// same config keys and cannot require nwss.js (requiring the CLI entry point
+// would run a scan), so a copy there was the only way to interpret them -- and
+// it interpreted `blocked` as a domain list instead of a URL regex.
 
 // Per-pattern match counters for the `blocked` regex (site + global,
 // combined). Keyed by RegExp.source so the same pattern appearing in both
@@ -1896,35 +1859,13 @@ if (forceDebug && globalComments) {
  * @param {string} url - The URL string to parse.
  * @returns {string} The root domain, or the original hostname if parsing fails (e.g., for IP addresses or invalid URLs), or an empty string on error.
  */
-// psl.parse memoized by hostname. The request handlers parse the root domain
-// of EVERY request, and a page hits the same few hosts repeatedly (CDN,
-// analytics, ad domains) — so a hostname-keyed memo turns almost all of those
-// into Map hits instead of repeated public-suffix-list lookups. Keyed by
-// hostname (not full URL) so distinct paths/queries on one host share one
-// entry: higher hit rate, fewer + shorter keys than a URL-keyed cache.
-// psl.parse is pure and never throws (malformed input → {domain: null}), so
-// the catch is defensive only.
-const _hostRootCache = new Map();
-function rootDomainForHost(hostname) {
-  if (!hostname) return '';
-  const cached = _hostRootCache.get(hostname);
-  if (cached !== undefined) return cached;
-  let result;
-  // An IP literal has no public suffix, but psl treats the octets as labels and
-  // hands back the last two: '127.0.0.1' -> '0.1', '192.168.1.10' -> '1.10'.
-  // That put junk like '||1.10^' in generated output, and merged unrelated hosts
-  // that happen to share their final two octets (8.8.8.8 and 1.8.8.8 both ->
-  // '8.8') into one identity. An IP is its own root.
-  if (net.isIP(hostname)) {
-    _hostRootCache.set(hostname, hostname);
-    return hostname;
-  }
-  try { const parsed = psl.parse(hostname); result = parsed.domain || hostname; }
-  catch { result = hostname; }
-  if (_hostRootCache.size > 5000) _hostRootCache.clear();
-  _hostRootCache.set(hostname, result);
-  return result;
-}
+// rootDomainForHost comes from lib/har.js -- ONE derivation, shared with the
+// capture path, netlog/mozlog and scripts/cbcdn-hosts.js. nwss.js had its own
+// memoized copy: verdict-identical over 26 hosts, but with its own cache, and
+// a bug fixed in one copy stayed live in the other. It did: both pinned the
+// url each cache key was cut from (V8 keeps a substring as a SlicedString
+// referencing its parent), measured at 20.0MB held here for 5000 hosts in 4KB
+// urls where the hostnames need 0.3MB. The shared one flattens its keys.
 function getRootDomain(url) {
   try { return rootDomainForHost(new URL(url).hostname); }
   catch { return ''; }
@@ -2349,8 +2290,12 @@ function setupFrameHandling(page, forceDebug) {
       // fetch a different host, so blocking one here never reveals the NEXT host
       // in a fallback chain the way a live scan or the PAC walk does.
       const inertKeys = [];
-      if (globalBlocked.length) inertKeys.push(`blocked (global, ${globalBlocked.length})`);
-      const siteBlocked = chosenSites.reduce((n, s) => n + (Array.isArray(s.blocked) ? s.blocked.length : 0), 0);
+      // Counted through toPatternArray for the same reason the list is merged
+      // that way: a string global list would otherwise report its CHARACTER
+      // count -- `blocked: "ads\.invalid"` printed "blocked (global, 12)".
+      const globalBlockedCount = toPatternArray(globalBlocked).length;
+      if (globalBlockedCount) inertKeys.push(`blocked (global, ${globalBlockedCount})`);
+      const siteBlocked = chosenSites.reduce((n, s) => n + toPatternArray(s.blocked).length, 0);
       if (siteBlocked) inertKeys.push(`blocked (per-site, ${siteBlocked})`);
       if (blockDomainsByUrl.length) inertKeys.push(`blockDomainsByUrl (${blockDomainsByUrl.length})`);
       if (ignoreDomainsByUrl.length) inertKeys.push(`ignoreDomainsByUrl (${ignoreDomainsByUrl.length})`);
@@ -2386,8 +2331,24 @@ function setupFrameHandling(page, forceDebug) {
         // the same VERDICT whichever path runs it. The live path's side effect
         // -- aborting the request, which can advance a fallback chain -- cannot
         // be replayed into a recording; that is what a live scan and the PAC
-        // walk are for. The verdict is what diverged, and this closes it.
-        blocked: [...globalBlocked, ...(Array.isArray(siteConfig.blocked) ? siteConfig.blocked : [])],
+        // walk are for.
+        //
+        // This comment used to end "the verdict is what diverged, and this
+        // closes it", which was true of even_blocked and false of `blocked`:
+        // passing the list closed nothing while the capture path matched it
+        // against the HOSTNAME and the live path against the full URL, so only
+        // a bare-hostname entry agreed. Both now compile it through
+        // lib/pattern-list.js and test it against the url.
+        // toPatternArray, not a bare spread: the GLOBAL list is destructured
+        // from the config raw (normalizeSiteConfig only walks per-site config),
+        // so `blocked: "ads\.invalid"` arrives here as a STRING -- and
+        // [...'ads\.invalid'] is twelve single characters, one of which is
+        // '.', which as a regex matches every url. Measured: every request
+        // skipped as blocked and zero rules emitted. The live path never saw
+        // this because it hands the raw value to compilePatternList, whose own
+        // string guard then covers it; merging two lists first is what needs
+        // the coercion up front.
+        blocked: [...toPatternArray(globalBlocked), ...toPatternArray(siteConfig.blocked)],
         blockDomainsByUrl,
         ignoreDomainsByUrl
       });

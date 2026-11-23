@@ -22,6 +22,27 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { sniffFormat, parseCapture, selectSitesForCapture, pageUrlForSite, matchEntries } = require('../lib/capture');
 
+// Child mode for the retention check at the end of this file: hammer
+// rootDomainForHost with hosts cut out of long urls, force a collection, and
+// print the heap still held. A separate process because retention is only
+// observable after a forced gc, and --expose-gc is not on by default.
+if (process.env.NWSS_HAR_MEMCHILD && process.argv[2] === '--memcheck') {
+  const { rootDomainForHost } = require('../lib/har');
+  const N = 20000, QS = 4000;
+  if (global.gc) { global.gc(); global.gc(); }
+  const before = process.memoryUsage().heapUsed;
+  for (let i = 0; i < N; i++) {
+    // The url is built, parsed and dropped inside the loop: nothing but the
+    // cache can be holding it afterwards.
+    const url = `https://cdn${i}.host${i}.example.com/px?d=` + 'a'.repeat(QS);
+    rootDomainForHost(new URL(url).hostname);
+  }
+  if (global.gc) { global.gc(); global.gc(); }
+  const after = process.memoryUsage().heapUsed;
+  console.log(((after - before) / 1048576).toFixed(2));
+  process.exit(0);
+}
+
 let pass = 0, fail = 0;
 const check = (name, got, want) => {
   const ok = JSON.stringify(got) === JSON.stringify(want);
@@ -566,13 +587,91 @@ for (const evenBlocked of [false, true]) {
   check('capture: even_blocked keeps a `blocked` host, as it does live',
     run({ blocked: ['ads.invalid'], includeBlocked: true }),
     ['ads.invalid', 'cdn.invalid', 'player.invalid']);
-  // Wildcards come free by reusing output.js's matcher rather than a fourth copy.
-  check('capture: `blocked` honours a wildcard entry',
-    run({ blocked: ['*.invalid'] }), []);
+  // `blocked` is a REGEX list tested against the full url -- what --help
+  // documents and what the live path does (nwss.js: allBlockedRegexes[i]
+  // .test(reqUrl)). So a URL-shaped entry must block, which is the whole point
+  // of the key for an anti-adblock bait, and it did not: matched against the
+  // HOSTNAME through the ignoreDomains matcher, only a bare hostname ever
+  // agreed with the live path.
+  check('capture: a URL-shaped `blocked` regex blocks, as it does live',
+    run({ blocked: ['https:\\/\\/ads\\.invalid\\/a\\.js'] }),
+    ['cdn.invalid', 'player.invalid']);
+  check('capture: an alternation in `blocked` blocks every branch',
+    run({ blocked: ['(ads|cdn)\\.invalid'] }), ['player.invalid']);
+  // A path-only pattern cannot work against a hostname at all, so this is the
+  // shape that proves the match is against the url rather than the host.
+  check('capture: a path-only `blocked` regex blocks',
+    run({ blocked: ['\\/jwplayer\\.js$'] }), ['ads.invalid', 'cdn.invalid']);
+
+  // This check used to assert the OPPOSITE: that a wildcard entry in `blocked`
+  // globbed hostnames, with the comment "wildcards come free by reusing
+  // output.js's matcher". Free, but wrong -- the live path compiles `blocked`
+  // with new RegExp(), where '*.invalid' throws "Nothing to repeat" and is
+  // dropped, so a wildcard entry has never blocked anything on a live scan and
+  // is documented nowhere. Honouring it on one path only is the divergence this
+  // file exists to prevent, so it is now dropped on BOTH -- and loudly, since a
+  // silently ignored block entry is the failure mode the verdict-only banner
+  // was added for. Wildcards remain supported in ignoreDomains, where they ARE
+  // documented and where the live path honours them (checked above).
+  const warned = [];
+  const realWarn = console.warn;
+  console.warn = (...a) => warned.push(a.join(' '));
+  const wildResult = run({ blocked: ['*.invalid'] });
+  console.warn = realWarn;
+  check('capture: a wildcard in `blocked` is dropped, as it is live',
+    wildResult, ['ads.invalid', 'cdn.invalid', 'player.invalid']);
+  check('capture: ...and the dropped pattern is reported, not silent',
+    warned.length === 1 && warned[0].includes('*.invalid') && /blocked/.test(warned[0]), true);
 
   // blockDomainsByUrl: same verdict, selected by url instead of host.
   check('capture: blockDomainsByUrl blocks by url pattern',
     run({ blockDomainsByUrl: ['\\/b\\.js$'] }), ['ads.invalid', 'player.invalid']);
+
+  // ...and it blocks the whole DOMAIN, not just the matching url. Live, one
+  // matching url puts that request's registrable domain into
+  // _dynamicallyBlockedDomains and every later request on it or a subdomain is
+  // aborted; the capture path marked only the matching urls, so the key read as
+  // "block this domain, identified by one of its urls" and behaved as "block
+  // these urls". A separate entry set, because the one above has a single url
+  // per host and so cannot tell the two readings apart.
+  {
+    const d = (host, path) => ({
+      host, url: `https://${host}${path}`,
+      rootDomain: host.split('.').slice(-2).join('.'),
+      resourceType: 'script', blocked: false
+    });
+    const spread = [
+      d('ads.invalid', '/trigger.js'),    // matches the pattern
+      d('ads.invalid', '/innocent.js'),   // same host, does NOT match
+      d('cdn.ads.invalid', '/sub.js'),    // subdomain of the blocked root
+      d('safe.invalid', '/x.js')          // unrelated
+    ];
+    const runSpread = opts => [...matchEntries(spread, site, Object.assign(
+      { pageUrl: 'https://page.invalid/' }, opts)).matchedDomains].sort();
+    check('capture: blockDomainsByUrl baseline sees every domain',
+      runSpread({}), ['ads.invalid', 'safe.invalid']);
+    check('capture: blockDomainsByUrl blocks the whole domain, as it does live',
+      runSpread({ blockDomainsByUrl: ['\\/trigger\\.js$'] }), ['safe.invalid']);
+    // Entry ORDER must not decide it: live the set applies for the rest of the
+    // scan, so a recording -- which holds every url up front -- has to collect
+    // the set before filtering. With the trigger LAST, a during-the-loop
+    // implementation would let the earlier requests through.
+    const reversed = [...spread].reverse();
+    const runRev = opts => [...matchEntries(reversed, site, Object.assign(
+      { pageUrl: 'https://page.invalid/' }, opts)).matchedDomains].sort();
+    check('capture: ...regardless of where the triggering url sits',
+      runRev({ blockDomainsByUrl: ['\\/trigger\\.js$'] }), ['safe.invalid']);
+  }
+
+  // The STRING form of either key used to crash the capture path outright --
+  // `(blockDomainsByUrl || []).map(...)` is a TypeError on a string -- while
+  // the live path has always coerced it (compilePatternList's string guard).
+  // Both now go through that same guard, so a config written in the documented
+  // string form reaches the same verdict on both paths instead of killing one.
+  check('capture: blockDomainsByUrl as a string is one pattern, not a crash',
+    run({ blockDomainsByUrl: '\\/b\\.js$' }), ['ads.invalid', 'player.invalid']);
+  check('capture: ignoreDomainsByUrl as a string is one pattern, not a crash',
+    run({ ignoreDomainsByUrl: '\\/jwplayer\\.js' }), ['ads.invalid', 'cdn.invalid']);
 
   // ignoreDomainsByUrl is pure analysis and so is reproduced exactly.
   check('capture: ignoreDomainsByUrl drops the matching root',
@@ -727,6 +826,228 @@ for (const evenBlocked of [false, true]) {
     /--dns-cache/.test(hrSource) && /enableDiskCache\(\)/.test(hrSource), true);
   check('har-rules.js routes them through the same --dns',
     /@9\.9\.9\.9/.test(argvAfter(() => hrRun(resCfg, ['--dns', '9.9.9.9']))), true);
+}
+
+// ---- the two tools must agree on a PER-SITE `blocked` entry ---------------
+// The existing agreement checks cover even_blocked and a preserve-log HAR.
+// Neither could see this: har-rules.js read the GLOBAL `blocked` only, while
+// nwss.js --har merges global + per-site. They agreed for exactly as long as
+// the key was matched against the hostname, because a regex-shaped entry was
+// inert on both paths -- so the moment it started working in nwss, a per-site
+// entry blocked there and not here. Measured at that point: 1 rule through
+// nwss, 2 through har-rules, from one config and one capture.
+{
+  const pHar = F('parity-blocked.har');
+  fs.writeFileSync(pHar, JSON.stringify({ log: {
+    pages: [{ title: 'https://psite.invalid/' }],
+    entries: [harEntry('https://a-third.invalid/a.js', 'script', 'application/javascript'),
+              harEntry('https://b-third.invalid/b.js', 'script', 'application/javascript')] } }));
+  const base = { url: 'https://psite.invalid/', filterRegex: ['^https://[ab]-third\\.invalid/'],
+    firstParty: false, thirdParty: true };
+
+  const bothTools = (name, cfgObj) => {
+    const cfgFile = F(name + '.json');
+    fs.writeFileSync(cfgFile, JSON.stringify(cfgObj));
+    const out = F(name + '-out.txt');
+    run(['--custom-json', cfgFile, '--har', pHar, '--site', '0', '--output', out, '--silent']);
+    return { viaNwss: outLines(out).filter(l => l.startsWith('||')).sort(),
+             viaHarRules: runHarRules(cfgFile, 0, pHar) };
+  };
+
+  // Per-site, which is the form that diverged.
+  const perSite = bothTools('parity-persite',
+    { sites: [Object.assign({}, base, { blocked: ['a-third\\.invalid'] })] });
+  check('per-site `blocked` blocks through nwss --har',
+    perSite.viaNwss, ['||b-third.invalid^']);
+  check('...and har-rules.js agrees',
+    perSite.viaHarRules, perSite.viaNwss);
+
+  // Global, which already agreed -- asserted so the fix cannot trade one for
+  // the other.
+  const globalForm = bothTools('parity-global',
+    { blocked: ['a-third\\.invalid'], sites: [base] });
+  check('global `blocked` still blocks through both tools',
+    globalForm.viaHarRules, globalForm.viaNwss);
+  check('...and blocks the same host as the per-site form',
+    globalForm.viaNwss, ['||b-third.invalid^']);
+
+  // Both lists at once: nwss merges them, so har-rules must too.
+  const both = bothTools('parity-both',
+    { blocked: ['a-third\\.invalid'], sites: [Object.assign({}, base, { blocked: ['b-third\\.invalid'] })] });
+  check('global + per-site `blocked` are merged, not one or the other',
+    both.viaNwss, []);
+  check('...and har-rules.js merges them the same way',
+    both.viaHarRules, both.viaNwss);
+}
+
+// ---- a GLOBAL `blocked` given as a bare string -----------------------------
+// Found by asking what the differential matrix could not see: it calls
+// matchEntries directly, and this bug lives in the CALLER. The global list is
+// destructured from the config raw -- normalizeSiteConfig only walks per-site
+// config, which is why compilePatternList carries its own string guard -- so
+// `blocked: "ads\.invalid"` reaches the capture branch as a STRING, and
+// [...string] spreads it into twelve single characters. Harmless while they
+// were matched as domain patterns; as regexes one of them is '.', which
+// matches every url. Measured before the fix: 3 requests, all 3 skipped as
+// blocked, ZERO rules, with nothing in the output saying why. Runs the real
+// nwss because the defect is in how the branch merges two config values.
+{
+  const strHar = F('globalstr.har');
+  fs.writeFileSync(strHar, JSON.stringify({ log: {
+    pages: [{ title: 'https://strsite.invalid/' }],
+    entries: [harEntry('https://third-a.invalid/a.js', 'script', 'application/javascript'),
+              harEntry('https://third-b.invalid/b.js', 'script', 'application/javascript')] } }));
+  const site = { url: 'https://strsite.invalid/', filterRegex: ['^https://third-[ab]\\.invalid/'],
+    firstParty: false, thirdParty: true };
+
+  const mk = (name, blocked) => {
+    const f = F(name + '.json');
+    fs.writeFileSync(f, JSON.stringify({ blocked, sites: [site] }));
+    return f;
+  };
+  const rulesWith = cfgFile => {
+    const out = F('strout-' + path.basename(cfgFile) + '.txt');
+    run(['--har', strHar, '--custom-json', cfgFile, '-o', out]);
+    return outLines(out).filter(l => !l.startsWith('!')).sort();
+  };
+
+  // A string that matches NOTHING must not block anything.
+  check('global `blocked` as a string does not block everything',
+    rulesWith(mk('gs-nomatch', 'nomatch\\.invalid')),
+    ['||third-a.invalid^', '||third-b.invalid^']);
+  // ...and the same string form must still work as ONE pattern, as it does live.
+  check('global `blocked` as a string works as one pattern',
+    rulesWith(mk('gs-match', 'third-a\\.invalid')), ['||third-b.invalid^']);
+  // The array form is unchanged by any of this.
+  check('global `blocked` as an array is unaffected',
+    rulesWith(mk('gs-array', ['third-a\\.invalid'])), ['||third-b.invalid^']);
+  // The banner counted the string's CHARACTERS: "blocked (global, 12)".
+  const banner = run(['--har', strHar, '--custom-json', mk('gs-count', 'nomatch\\.invalid'),
+    '-o', F('strout-count.txt')]);
+  const m = banner.match(/blocked \(global, (\d+)\)/);
+  check('...and the banner counts patterns, not characters', m && m[1], '1');
+}
+
+// ---- reading the HAR itself: the two failures that are the FORMAT's ---------
+// A HAR is one JSON document, so unlike a net-log or a MOZ_LOG (which
+// lib/linereader.js streams in 4MB chunks) it has to be held whole. Both
+// consequences used to reach the user as somebody else's error text, with no
+// hint that another capture format of the same page would have worked.
+{
+  const { parseHar, rootDomainForHost } = require('../lib/har');
+
+  // A HAR is only valid once the save COMPLETES -- half a HAR is not a HAR,
+  // where a net-log survives a killed browser and reports `truncated`.
+  const whole = JSON.stringify({ log: { pages: [{ title: 'https://site.example/' }],
+    entries: [harEntry('https://third.example/a.js', 'script', 'application/javascript')] } });
+  const cut = F('cut.har');
+  fs.writeFileSync(cut, whole.slice(0, whole.length - 30));
+  let cutMsg = '';
+  try { parseHar(cut); } catch (err) { cutMsg = err.message; }
+  check('a half-written HAR is reported as unfinished, not as bad JSON',
+    /ends mid-document/.test(cutMsg) && /net-log|MOZ_LOG/.test(cutMsg), true);
+  check('...and the message names the file', cutMsg.includes(cut), true);
+
+  // Malformed-but-complete JSON must NOT claim truncation -- that is the half
+  // of the message the user can act on, so a wrong one is worse than none.
+  const junk = F('junk.har');
+  fs.writeFileSync(junk, '{"log": {"entries": [} }');
+  let junkMsg = '';
+  try { parseHar(junk); } catch (err) { junkMsg = err.message; }
+  check('complete-but-invalid JSON is not blamed on truncation',
+    /not valid JSON/.test(junkMsg) && !/ends mid-document/.test(junkMsg), true);
+
+  // Over 512MiB (V8's max string length) a HAR cannot be read AT ALL, and
+  // "Save All As HAR" includes response bodies, so it is reachable: 118MB for
+  // 3000 requests measured, and 564MB fails. Driven by making readFileSync
+  // raise the error V8 raises, because the alternative is a 512MB fixture.
+  const realRead = fs.readFileSync;
+  let bigMsg = '';
+  try {
+    fs.readFileSync = (...args) => {
+      if (String(args[0]).endsWith('big.har')) {
+        const err = new Error('Cannot create a string longer than 0x1fffffe8 characters');
+        err.code = 'ERR_STRING_TOO_LONG';
+        throw err;
+      }
+      return realRead(...args);
+    };
+    const big = F('big.har');
+    fs.writeFileSync(big, whole);
+    try { parseHar(big); } catch (err) { bigMsg = err.message; }
+  } finally {
+    fs.readFileSync = realRead;
+  }
+  check('an oversized HAR says so, and names a format that streams',
+    /too large to read/.test(bigMsg) && /net-log|MOZ_LOG/.test(bigMsg) &&
+    !/0x1fffffe8/.test(bigMsg), true);
+  // The stub is restored in the finally above; prove the real path still works
+  // rather than leaving a monkeypatched fs to the checks that follow.
+  const okHar = F('ok.har');
+  fs.writeFileSync(okHar, whole);
+  check('a normal HAR still parses once the stub is gone', parseHar(okHar).entries.length, 1);
+
+  // rootDomainForHost is memoized (psl.parse was 14.5ms of a 39ms parse on a
+  // 3000-entry HAR over 60 hosts). A cache that returns one host's answer for
+  // another would mis-attribute every rule, so the checks are about ISOLATION,
+  // not speed.
+  const probes = [['a.b.example.co.uk', 'example.co.uk'], ['example.com', 'example.com'],
+    ['x.example.com', 'example.com'], ['192.0.2.1', '192.0.2.1'],
+    ['2001:db8::1', '2001:db8::1'], ['localhost', 'localhost'],
+    ['xn--xample-2of.com', 'xn--xample-2of.com'], ['', '']];
+  const firstPass = probes.map(([h]) => rootDomainForHost(h));
+  const secondPass = probes.map(([h]) => rootDomainForHost(h));
+  check('memoized roots are correct', firstPass, probes.map(([, want]) => want));
+  check('...and identical on a second call', secondPass, firstPass);
+  // Interleaved, so a single-slot or last-write-wins cache cannot pass.
+  const interleaved = [];
+  for (let i = 0; i < 3; i++) for (const [h] of probes) interleaved.push(rootDomainForHost(h));
+  check('...and do not leak between hosts when interleaved',
+    interleaved.every((v, i) => v === firstPass[i % probes.length]), true);
+
+  // ONE compiler for a config key's regex list, asserted from SOURCE. The
+  // capture path grew its own reading of `blocked` only because the compiler
+  // lived in nwss.js, which lib/har.js cannot require. A behavioural check
+  // cannot see a second copy appear; this can.
+  const harSrc2 = fs.readFileSync(path.join(__dirname, '..', 'lib', 'har.js'), 'utf8');
+  const nwssSrc2 = fs.readFileSync(path.join(__dirname, '..', 'nwss.js'), 'utf8');
+  check('both paths compile config regex lists through lib/pattern-list.js',
+    /require\('\.\/pattern-list'\)/.test(harSrc2) &&
+    /require\('\.\/lib\/pattern-list'\)/.test(nwssSrc2) &&
+    !/function compilePatternList/.test(nwssSrc2) &&
+    !/function compilePatternList/.test(harSrc2), true);
+  // ...and `blocked` is tested against the URL there, not the hostname.
+  check('lib/har.js tests `blocked` against the url, not the host',
+    /blockedRes\.some\(r => r\.test\(e\.url\)\)/.test(harSrc2) &&
+    !/blockedMatch\(e\.host\)/.test(harSrc2), true);
+
+  // ONE derivation, asserted from SOURCE. nwss.js carried its own memoized
+  // copy of rootDomainForHost -- verdict-identical, but the url-pinning bug
+  // above existed in BOTH and was fixed in one, which is the drift this repo
+  // keeps paying for (subDomains, output_regex, a wildcard ignoreDomains).
+  // A behavioural check cannot see a second copy appear; this can.
+  const nwssSrc = fs.readFileSync(path.join(__dirname, '..', 'nwss.js'), 'utf8');
+  check('nwss.js imports rootDomainForHost rather than defining its own',
+    /require\('\.\/lib\/har'\)/.test(nwssSrc) &&
+    /rootDomainForHost/.test(nwssSrc) &&
+    !/function rootDomainForHost/.test(nwssSrc), true);
+
+  // ...and the cache must not PIN the urls its keys were cut from. Every
+  // caller arrives via `new URL(someUrl).hostname`, which V8 keeps as a
+  // SlicedString referencing its parent -- so an unflattened key holds the
+  // whole url for as long as the cache lives, while the entries that url
+  // belonged to are long gone. This is the trap lib/mozlog.js documents, and
+  // caching is what newly exposed lib/har.js to it. Measured on the workload
+  // in the child above: 79.6MB retained before flat(), 3.0MB after, against
+  // ~1.1MB for the hostnames themselves. The budget sits far from both.
+  if (!process.env.NWSS_HAR_MEMCHILD) {
+    const res = require('child_process').spawnSync(
+      process.execPath, ['--expose-gc', __filename, '--memcheck'],
+      { encoding: 'utf8', env: { ...process.env, NWSS_HAR_MEMCHILD: '1' } });
+    const retainedMb = parseFloat((res.stdout || '').trim());
+    check(`the root cache does not pin parent urls (${isNaN(retainedMb) ? '?' : retainedMb.toFixed(1)}MB for 20000 hosts in 4KB urls)`,
+      !isNaN(retainedMb) && retainedMb < 12, true);
+  }
 }
 
 fs.rmSync(dir, { recursive: true, force: true });
