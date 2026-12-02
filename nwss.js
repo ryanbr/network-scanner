@@ -104,7 +104,7 @@ const { createGhostCursor, ghostMove, ghostClick, ghostRandomMove, resolveGhostC
 // Domain detection cache for performance optimization
 const { createSmartCache } = require('./lib/smart-cache'); // Smart cache system
 const { clearPersistentCache } = require('./lib/smart-cache');
-const { needsProxy, getProxyArgs, applyProxyAuth, getProxyInfo, getProxyIdentity, testProxy, prepareSocksRelays, closeAllSocksRelays, getSocksRelayStats } = require('./lib/proxy');
+const { needsProxy, getProxyArgs, applyProxyAuth, getProxyInfo, getProxyIdentity, testProxy, prepareSocksRelays, closeAllSocksRelays, getSocksRelayStats, describeProxyFailureCause } = require('./lib/proxy');
 
 // How many times the per-batch proxy pre-flight may dial before the batch is
 // skipped. One sample used to decide for every URL in the batch: measured on a
@@ -115,32 +115,22 @@ const { needsProxy, getProxyArgs, applyProxyAuth, getProxyInfo, getProxyIdentity
 // skipped at the first refusal rather than three timeouts later.
 const PROXY_PREFLIGHT_ATTEMPTS = 3;
 
-// Attribute a proxy-layer navigation failure to the end of the connection that
-// actually caused it. A local proxy_max_tunnels queue timeout and a failed
-// upstream dial BOTH reach Chromium as ERR_SOCKS_CONNECTION_FAILED (both answer
-// the relay's client with SOCKS reply 0x05), so the generic advice below sent
-// operators to the wrong end: measured on a real admiral pass, 172 of 173 shed
-// opens were the LOCAL cap while the line asked whether the proxy was running
-// and the credentials were right. Reads the live relay gauge, so the advice
-// follows the evidence instead of listing every possibility. Falls back to the
-// original wording when there is no relay -- an unauthenticated proxy has none,
-// and then none of this applies.
-function describeProxyFailureCause() {
-  let relays = [];
-  try { relays = getSocksRelayStats() || []; } catch (_) { relays = []; }
-  if (!relays.length) {
-    return 'Check: is the proxy running? Are credentials correct? Is the target reachable from the proxy?';
-  }
-  const local = relays.reduce((n, r) => n + (r.queueTimeouts || 0), 0);
-  const upstream = relays.reduce((n, r) => n + (r.errors || 0), 0);
-  const gauge = relays
-    .map(r => `${r.key} via 127.0.0.1:${r.port} — ${r.openTunnels}/${r.maxTunnels || '∞'} tunnel(s) in use, ${r.queueDepth} queued, ${r.queueTimeouts} shed by the local cap, ${r.errors} upstream open failure(s)`)
-    .join('; ');
-  const lead = local > upstream
-    ? `Check the LOCAL cap first — ${local} open(s) shed by proxy_max_tunnels vs ${upstream} upstream failure(s) so far. Raise proxy_max_tunnels toward what the provider actually grants, or lower max_concurrent_sites so slots free sooner`
-    : `Check the UPSTREAM first — ${upstream} upstream open failure(s) vs ${local} shed by the local cap so far. Is the proxy running, are the credentials right, is the target reachable from it, and is the account past its concurrent-tunnel quota`;
-  return `${lead}. Relay now: ${gauge}`;
+// Which failures deserve a second attempt at the END of a scan. The test is
+// deliberately narrow: these are the failures where the URL never got a fair
+// attempt at all -- the batch was shed before launching a browser, or the batch
+// hung and the URL was still in flight when the browser was restarted under it.
+// A dead domain, a Cloudflare skip or a navigation timeout is the SITE being
+// itself, and re-running those would add their full delay budget per URL for
+// the same answer. Measured on a real admiral pass: this selects the 9 URLs a
+// shed batch lost and the 3 a hung batch lost, and nothing else of 55.
+function isRetryableFailure(error) {
+  if (!error || typeof error !== 'string') return false;
+  return error === 'Batch timeout' ||
+    error.startsWith('Proxy unreachable') ||
+    error.includes('ERR_SOCKS_') ||
+    error.includes('ERR_PROXY_');
 }
+
 // Dry run functionality
 const { initializeDryRunCollections, addDryRunMatch, processDryRunResults, writeDryRunOutput } = require('./lib/dry-run');
 // Enhanced site data clearing functionality
@@ -6507,6 +6497,61 @@ function setupFrameHandling(page, forceDebug) {
   let results = [];
   let processedUrlCount = 0;
   let urlsSinceLastCleanup = 0;
+
+  // --- one retry pass, for URLs that never got a fair attempt ---------------
+  // Tasks are collected as they fail (see isRetryableFailure) and run once more
+  // after the last batch, as extra entries appended to allTasks/batchBounds --
+  // so the existing loop body runs them, rather than a second copy of it. A URL
+  // that SUCCEEDED is never re-scanned, and neither is one whose failure the
+  // retry cannot change; the hung-batch path already keeps the results of URLs
+  // that completed inside the hung batch, so only the stragglers come back.
+  const retryQueue = [];
+  let retryPassQueued = false;
+
+  // Appends the retry pass and returns whether it did. Called from the loop's
+  // own CONDITION, which is what makes a single pass over a growing bounds list
+  // work: when batchIndex reaches the end, this runs, appends, and returns true
+  // so the loop continues into the appended batches. Putting it at the end of
+  // the body instead would be skipped by the body's `continue` paths -- one of
+  // which is the pre-flight skip, i.e. exactly the case this exists for.
+  const maybeQueueRetryPass = () => {
+    if (retryPassQueued || retryQueue.length === 0) return false;
+    retryPassQueued = true;
+
+    // Drop the superseded failure entries. This is HYGIENE, not arithmetic, and
+    // mutation-testing is what established the difference: removing this line
+    // leaves every check green, because `successfulPageLoads` counts r.success
+    // and `pagesWithMatches` counts r.success || r.hasMatches -- a stale FAILURE
+    // adds to neither, and it carries rules: [] so processResults sees nothing.
+    // It is kept so `results` holds one entry per URL rather than a failure the
+    // run went on to disprove, which any future consumer reading per-URL
+    // outcomes would otherwise trip over.
+    results = results.filter(r => !r.__retryRequeued);
+    // This one IS arithmetic: these URLs were counted as processed when they
+    // failed and are about to be counted again, so the hang check's
+    // `Processed: X/55` would otherwise run past the total.
+    processedUrlCount = Math.max(0, processedUrlCount - retryQueue.length);
+
+    // Same single-proxy-per-batch rule the main bounds follow, so a retry batch
+    // cannot straddle two proxies and force a browser restart mid-batch.
+    retryQueue.sort((a, b) => proxyKeyFor(a.config).localeCompare(proxyKeyFor(b.config)));
+    const start = allTasks.length;
+    for (const task of retryQueue) allTasks.push(task);
+    for (let i = start; i < allTasks.length; ) {
+      let end = Math.min(i + RESOURCE_CLEANUP_INTERVAL, allTasks.length);
+      const key = proxyKeyFor(allTasks[i].config);
+      for (let j = i + 1; j < end; j++) {
+        if (proxyKeyFor(allTasks[j].config) !== key) { end = j; break; }
+      }
+      batchBounds.push([i, end]);
+      i = end;
+    }
+
+    if (!silentMode) {
+      console.log(formatLogMessage('info', `Retrying ${retryQueue.length} URL(s) that never got a fair attempt (shed batch or hung batch); URLs that already succeeded are not re-scanned`));
+    }
+    return true;
+  };
   
   if (!silentMode && totalUrls > 0) {
     console.log(`\n${messageColors.processing('Processing')} ${totalUrls} URLs with TRUE concurrency ${effectiveConcurrency}...`);
@@ -6658,7 +6703,7 @@ function setupFrameHandling(page, forceDebug) {
  const configToIndex = new Map();
  for (let i = 0; i < sites.length; i++) configToIndex.set(sites[i], i);
  try {
-   for (let batchIndex = 0; batchIndex < batchBounds.length; batchIndex++) {
+   for (let batchIndex = 0; batchIndex < batchBounds.length || maybeQueueRetryPass(); batchIndex++) {
     const [batchStart, batchEnd] = batchBounds[batchIndex];
     const currentBatch = allTasks.slice(batchStart, batchEnd);
 
@@ -6880,6 +6925,14 @@ function setupFrameHandling(page, forceDebug) {
             success: false, url: task.url, rules: [],
             error: `Proxy unreachable: ${health.error}`
           }));
+          if (!retryPassQueued) {
+            // Shed before a browser was even launched, so these URLs have not
+            // been attempted at all -- the clearest case for a second look.
+            for (let i = 0; i < currentBatch.length; i++) {
+              skipResults[i].__retryRequeued = true;
+              retryQueue.push(currentBatch[i]);
+            }
+          }
           results.push(...skipResults);
           processedUrlCount += currentBatch.length;
           urlsSinceLastCleanup += currentBatch.length;
@@ -7289,6 +7342,19 @@ function setupFrameHandling(page, forceDebug) {
         Object.entries(errorSummary).forEach(([errorType, count]) => {
           console.log(formatLogMessage('debug', `  ${errorType}: ${count} error(s)`));
         });
+      }
+    }
+
+    // batchResults[i] is currentBatch[i]: batchTasks is built from currentBatch
+    // in order, and the hung-batch fallback maps over currentBatch too -- so a
+    // failed result can be traced back to its task without carrying an id.
+    if (!retryPassQueued) {
+      for (let i = 0; i < currentBatch.length; i++) {
+        const r = batchResults[i];
+        if (r && r.success === false && isRetryableFailure(r.error)) {
+          r.__retryRequeued = true;
+          retryQueue.push(currentBatch[i]);
+        }
       }
     }
 

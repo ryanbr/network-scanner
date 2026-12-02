@@ -25,7 +25,7 @@
 const fs = require('fs');
 const net = require('net');
 const path = require('path');
-const { parseProxyUrl, prepareSocksRelays, testProxy, getProxyInfo, getProxyIdentity } = require('../lib/proxy');
+const { parseProxyUrl, prepareSocksRelays, testProxy, getProxyInfo, getProxyIdentity, describeProxyFailureCause } = require('../lib/proxy');
 const { ensureRelay, getRelayPort, getRelayStats, closeAllRelays, upstreamKey } = require('../lib/socks-relay');
 
 let failures = 0;
@@ -539,6 +539,46 @@ process.on('exit', (code) => {
     check('both causes are latched per relay, so neither can spam a run',
       /reported:\s*\{\s*queue:\s*false,\s*dial:\s*false\s*\}/.test(relaySrc),
       'reported flags initialised on the relay entry');
+  }
+
+  // --- failure attribution: live occupancy outranks the run's totals --------
+  // The numbers below are the real ones from the admiral pass that exposed
+  // this: the run's totals stood at 37 upstream failures against 16 local
+  // sheds, so a totals-only verdict said "check the UPSTREAM" -- while the
+  // page being reported had just lost its MAIN DOCUMENT to the local queue at
+  // 80/80 tunnels in use with 9 still waiting. Pure function, synthetic stats,
+  // no sockets.
+  {
+    const saturatedNow = [{
+      key: '203.0.113.9:1080', port: 40001, activeConnections: 80,
+      errors: 37, queueTimeouts: 16, maxTunnels: 80, openTunnels: 80, queueDepth: 9
+    }];
+    const verdict = describeProxyFailureCause(saturatedNow);
+    check('a FULL pool with a queue is blamed locally, whatever the totals say',
+      /LOCAL cap first/.test(verdict) && /pool is FULL/.test(verdict),
+      verdict.slice(0, 120));
+    check('the local verdict shows the occupancy it was decided from',
+      /80\/80, 9 queued/.test(verdict), 'gauge carried into the advice');
+
+    // Same totals, pool NOT saturated: nothing points at the gate, so the
+    // cumulative comparison is all there is and the upstream leads.
+    const idleNow = [{ ...saturatedNow[0], openTunnels: 3, queueDepth: 0 }];
+    check('with slots free, an upstream-dominant run still points upstream',
+      /UPSTREAM first/.test(describeProxyFailureCause(idleNow)),
+      describeProxyFailureCause(idleNow).slice(0, 90));
+
+    // Local-dominant totals with slots free: the gate is still the better bet.
+    const localHeavy = [{ ...saturatedNow[0], errors: 1, queueTimeouts: 172, openTunnels: 2, queueDepth: 0 }];
+    check('a local-dominant run points at the cap even with slots free now',
+      /LOCAL cap first/.test(describeProxyFailureCause(localHeavy)),
+      '172 local vs 1 upstream');
+
+    check('with no relay at all the advice falls back to the generic form',
+      /is the proxy running/.test(describeProxyFailureCause([])),
+      'an unauthenticated proxy has no relay, so none of this applies');
+    check('the advice never carries a credential',
+      !/attrib-pw|passAAA/.test(describeProxyFailureCause(saturatedNow)),
+      'gauge is built from the redacted display key');
   }
 
   // --- the pre-flight retry -------------------------------------------------
