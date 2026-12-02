@@ -105,6 +105,42 @@ const { createGhostCursor, ghostMove, ghostClick, ghostRandomMove, resolveGhostC
 const { createSmartCache } = require('./lib/smart-cache'); // Smart cache system
 const { clearPersistentCache } = require('./lib/smart-cache');
 const { needsProxy, getProxyArgs, applyProxyAuth, getProxyInfo, getProxyIdentity, testProxy, prepareSocksRelays, closeAllSocksRelays, getSocksRelayStats } = require('./lib/proxy');
+
+// How many times the per-batch proxy pre-flight may dial before the batch is
+// skipped. One sample used to decide for every URL in the batch: measured on a
+// real admiral pass, a single stalled connect shed 9 URLs in 6 seconds while
+// the same upstream dialled in 0.20s before and after it, and the relay's own
+// counters recorded zero failures for that run. Only a TRANSIENT failure is
+// retried (lib/proxy.js decides which), so a genuinely dead proxy is still
+// skipped at the first refusal rather than three timeouts later.
+const PROXY_PREFLIGHT_ATTEMPTS = 3;
+
+// Attribute a proxy-layer navigation failure to the end of the connection that
+// actually caused it. A local proxy_max_tunnels queue timeout and a failed
+// upstream dial BOTH reach Chromium as ERR_SOCKS_CONNECTION_FAILED (both answer
+// the relay's client with SOCKS reply 0x05), so the generic advice below sent
+// operators to the wrong end: measured on a real admiral pass, 172 of 173 shed
+// opens were the LOCAL cap while the line asked whether the proxy was running
+// and the credentials were right. Reads the live relay gauge, so the advice
+// follows the evidence instead of listing every possibility. Falls back to the
+// original wording when there is no relay -- an unauthenticated proxy has none,
+// and then none of this applies.
+function describeProxyFailureCause() {
+  let relays = [];
+  try { relays = getSocksRelayStats() || []; } catch (_) { relays = []; }
+  if (!relays.length) {
+    return 'Check: is the proxy running? Are credentials correct? Is the target reachable from the proxy?';
+  }
+  const local = relays.reduce((n, r) => n + (r.queueTimeouts || 0), 0);
+  const upstream = relays.reduce((n, r) => n + (r.errors || 0), 0);
+  const gauge = relays
+    .map(r => `${r.key} via 127.0.0.1:${r.port} — ${r.openTunnels}/${r.maxTunnels || '∞'} tunnel(s) in use, ${r.queueDepth} queued, ${r.queueTimeouts} shed by the local cap, ${r.errors} upstream open failure(s)`)
+    .join('; ');
+  const lead = local > upstream
+    ? `Check the LOCAL cap first — ${local} open(s) shed by proxy_max_tunnels vs ${upstream} upstream failure(s) so far. Raise proxy_max_tunnels toward what the provider actually grants, or lower max_concurrent_sites so slots free sooner`
+    : `Check the UPSTREAM first — ${upstream} upstream open failure(s) vs ${local} shed by the local cap so far. Is the proxy running, are the credentials right, is the target reachable from it, and is the account past its concurrent-tunnel quota`;
+  return `${lead}. Relay now: ${gauge}`;
+}
 // Dry run functionality
 const { initializeDryRunCollections, addDryRunMatch, processDryRunResults, writeDryRunOutput } = require('./lib/dry-run');
 // Enhanced site data clearing functionality
@@ -5534,7 +5570,7 @@ function setupFrameHandling(page, forceDebug) {
             if (proxyErr) {
               const info = getProxyInfo(siteConfig);
               console.error(formatLogMessage('error', `${PROXY_TAG} ${proxyErr} — proxy: ${info} — URL: ${currentUrl}`));
-              console.error(formatLogMessage('error', `${PROXY_TAG} Check: is the proxy running? Are credentials correct? Is the target reachable from the proxy? Is the scan exceeding its concurrent-tunnel limit (see the SOCKS5 summary at the end of the run, and proxy_max_tunnels)?`));
+              console.error(formatLogMessage('error', `${PROXY_TAG} ${describeProxyFailureCause()}`));
             }
           }
           console.error(formatLogMessage('error', `Failed on ${currentUrl}: ${err.message}`));
@@ -6160,7 +6196,7 @@ function setupFrameHandling(page, forceDebug) {
         if (proxyErr) {
           const info = getProxyInfo(siteConfig);
           console.error(formatLogMessage('error', `${PROXY_TAG} ${proxyErr} — proxy: ${info} — URL: ${currentUrl}`));
-          console.error(formatLogMessage('error', `${PROXY_TAG} Check: is the proxy running? Are credentials correct? Is the target reachable from the proxy? Is the scan exceeding its concurrent-tunnel limit (see the SOCKS5 summary at the end of the run, and proxy_max_tunnels)?`));
+          console.error(formatLogMessage('error', `${PROXY_TAG} ${describeProxyFailureCause()}`));
         }
       }
 
@@ -6831,9 +6867,11 @@ function setupFrameHandling(page, forceDebug) {
 
       const proxyArgs = batchProxyKey ? getProxyArgs(currentBatch[0].config, forceDebug) : [];
 
-      // Pre-flight: verify proxy is reachable before launching browser
+      // Pre-flight: verify proxy is reachable before launching browser.
+      // Retried, because this one connect decides the fate of the WHOLE batch
+      // below -- see PROXY_PREFLIGHT_ATTEMPTS.
       if (proxyArgs.length > 0) {
-        const health = await testProxy(currentBatch[0].config, 5000);
+        const health = await testProxy(currentBatch[0].config, 5000, PROXY_PREFLIGHT_ATTEMPTS);
         if (!health.reachable) {
           const info = getProxyInfo(currentBatch[0].config);
           console.error(formatLogMessage('error', `${PROXY_TAG} Unreachable: ${info} — ${health.error}`));

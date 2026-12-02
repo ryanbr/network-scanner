@@ -36,6 +36,20 @@ const check = (name, ok, detail) => {
   if (!ok) failures++;
 };
 
+// A suite that stops EARLY must not read as green. An unref'd timer awaited by
+// the code under test lets Node leave with code 0 the moment it is the only
+// pending handle, so the run ends mid-await, prints no summary, and exits
+// successfully -- which is exactly what a since-fixed version of the
+// pre-flight retry pause did here. Nothing inside the async body can catch
+// that, because the body never resumes; only an exit hook can.
+let finished = false;
+process.on('exit', (code) => {
+  if (!finished && code === 0) {
+    console.log('\nFAIL  the suite exited before finishing — a pending await never resumed (unref\'d timer in the code under test?)');
+    process.exitCode = 1;
+  }
+});
+
 (async () => {
   const same = parseProxyUrl('socks5://user1:passAAA@10.0.0.9:1080');
   const otherPass = parseProxyUrl('socks5://user1:passBBB@10.0.0.9:1080');
@@ -459,6 +473,125 @@ const check = (name, ok, detail) => {
     }
   }
 
+  // --- failure ATTRIBUTION, without --debug ---------------------------------
+  // A queue timeout and a failed upstream dial both answer the relay's client
+  // with SOCKS reply 0x05, so Chromium renders them identically as
+  // ERR_SOCKS_CONNECTION_FAILED. The counters above feed the end-of-run
+  // summary, but a run losing pages needs the cause WHILE it runs, and
+  // production runs do not pass --debug. Measured on a real admiral pass: 172
+  // of 173 shed opens were the local cap, while the error line asked whether
+  // the proxy was running.
+  {
+    const warnLines = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warnLines.push(a.join(' '));
+
+    const deadCfg = { proxy: 'socks5://u:attrib-pw@127.0.0.1:1' };
+    let relayPort;
+    try {
+      await prepareSocksRelays([deadCfg], false);
+      relayPort = getRelayPort(parseProxyUrl(deadCfg.proxy));
+      // Two clients, so a per-request warn would speak twice.
+      for (let i = 0; i < 2; i++) {
+        await new Promise(res => {
+          const c = net.connect(relayPort, '127.0.0.1', () => c.write(Buffer.from([0x05, 0x01, 0x00])));
+          let step = 0;
+          c.on('data', () => {
+            if (step++ === 0) {
+              const host = Buffer.from('example.invalid');
+              c.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, host.length]), host, Buffer.from([0x01, 0xBB])]));
+            } else { c.destroy(); res(); }
+          });
+          c.on('error', () => res());
+          setTimeout(res, 5000).unref();
+        });
+      }
+    } finally {
+      console.warn = origWarn;
+    }
+
+    const dialWarns = warnLines.filter(l => /UPSTREAM tunnel open failed/.test(l));
+    check('a failed upstream dial says so WITHOUT --debug',
+      dialWarns.length === 1, `${dialWarns.length} warning(s) from 2 failed opens`);
+    check('the attribution warning does not repeat per request',
+      warnLines.filter(l => /tunnel open failed/.test(l)).length === 1,
+      `${warnLines.length} warn line(s) in total`);
+    check('the attribution warning leaks no credential',
+      !warnLines.some(l => /attrib-pw/.test(l)), 'no password in any warn line');
+
+    const stat = getRelayStats().find(r => r.port === relayPort);
+    check('getRelayStats reports LIVE occupancy, not just cumulative counts',
+      stat && typeof stat.openTunnels === 'number' && typeof stat.queueDepth === 'number',
+      stat ? `openTunnels=${stat.openTunnels} queueDepth=${stat.queueDepth} errors=${stat.errors}` : 'no stat');
+    await closeAllRelays(false);
+  }
+
+  // The queue-timeout twin of the check above cannot be DRIVEN here: the wait
+  // is TUNNEL_QUEUE_TIMEOUT_MS (20s) by design, and this suite runs in ~1s.
+  // Pinned against the shipped source instead, the way the drain budget and the
+  // validator registration are, so deleting the non-debug branch fails a check
+  // rather than silently restoring the version that said nothing.
+  {
+    const relaySrc = fs.readFileSync(path.join(__dirname, '..', 'lib', 'socks-relay.js'), 'utf8');
+    check('the queue-timeout path reports its cause without --debug too',
+      /reported\.queue/.test(relaySrc) && /LOCAL proxy_max_tunnels queue/.test(relaySrc),
+      'non-debug branch present, gated on a once-per-relay flag');
+    check('both causes are latched per relay, so neither can spam a run',
+      /reported:\s*\{\s*queue:\s*false,\s*dial:\s*false\s*\}/.test(relaySrc),
+      'reported flags initialised on the relay entry');
+  }
+
+  // --- the pre-flight retry -------------------------------------------------
+  // testProxy's answer decides the fate of a whole BATCH, so one sample of a
+  // flaky upstream used to shed every URL in it. Measured: one stalled connect
+  // lost 9 URLs in 6 seconds on an upstream dialling in 0.20s either side of
+  // it. Retried for a stall; NOT retried for a refusal, which would only pay
+  // 3x the timeout to re-learn the same answer. 192.0.2.1 is RFC 5737
+  // TEST-NET-1, which blackholes the SYN -- the only way to get a real
+  // connect timeout without a stub that can stall on demand.
+  {
+    const SHORT = 250;
+    const blackholed = { proxy: `socks5://192.0.2.1:1080` };
+
+    const t1 = Date.now();
+    const once = await testProxy(blackholed, SHORT);
+    const onceMs = Date.now() - t1;
+    check('the default is still ONE dial (callers that want no retry are unchanged)',
+      once.reachable === false && onceMs < SHORT * 2,
+      `${onceMs}ms for a ${SHORT}ms limit — ${once.error}`);
+
+    const t2 = Date.now();
+    const thrice = await testProxy(blackholed, SHORT, 3);
+    const thriceMs = Date.now() - t2;
+    check('a STALLED pre-flight is retried before the batch is shed',
+      thrice.reachable === false && thriceMs >= SHORT * 3,
+      `${thriceMs}ms across 3 attempts of ${SHORT}ms`);
+    check('the error names which attempt it was, so a log shows the retry happened',
+      /attempt 3\/3/.test(thrice.error || ''), thrice.error);
+    check('a stall is classified transient (what drives the retry)',
+      thrice.transient === true, `transient=${thrice.transient}`);
+
+    // Port 1 on loopback refuses immediately: deterministic, so asking again
+    // cannot change it.
+    const refused = { proxy: 'socks5://127.0.0.1:1' };
+    const t3 = Date.now();
+    const notRetried = await testProxy(refused, 2000, 3);
+    const refusedMs = Date.now() - t3;
+    // The ATTEMPT NUMBER is the discriminating signal, not the clock: a refusal
+    // comes back in ~1ms, so three of them plus two pauses still fit inside a
+    // loose timing bound -- a first version of this check bounded only the
+    // elapsed time and passed happily with the transient gate removed.
+    check('a REFUSED pre-flight is not retried -- the answer cannot change',
+      notRetried.reachable === false && notRetried.transient === false &&
+      /attempt 1\/3/.test(notRetried.error || '') && refusedMs < 400,
+      `${refusedMs}ms, transient=${notRetried.transient} — ${notRetried.error}`);
+    check('nwss wires the retry into the per-batch pre-flight',
+      /testProxy\(currentBatch\[0\]\.config,\s*5000,\s*PROXY_PREFLIGHT_ATTEMPTS\)/
+        .test(fs.readFileSync(path.join(__dirname, '..', 'nwss.js'), 'utf8')),
+      'the scan passes PROXY_PREFLIGHT_ATTEMPTS, not a bare timeout');
+  }
+
+  finished = true;
   console.log(failures === 0 ? `\nAll ${checks} check(s) passed` : `\n${failures} of ${checks} check(s) FAILED`);
   process.exit(failures === 0 ? 0 : 1);
 })().catch(e => { console.error('harness error:', e); process.exit(2); });
